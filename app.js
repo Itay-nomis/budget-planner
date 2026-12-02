@@ -77,7 +77,8 @@ function defaultState() {
     currency: 'ILS',
     plannedIncome: 0,
     categories: DEFAULT_CATEGORIES.map(([name, icon, color, limit]) => ({ id: uid(), name, icon, color, limit })),
-    entries: []
+    entries: [],
+    recurring: []
   };
 }
 
@@ -88,7 +89,7 @@ function isValidState(s) {
 function loadState() {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (isValidState(parsed)) return parsed;
+    if (isValidState(parsed)) return { recurring: [], ...parsed };
   } catch (_) { /* fall through */ }
   return defaultState();
 }
@@ -128,6 +129,34 @@ function monthStats(key) {
     byCat[k] = (byCat[k] || 0) + e.amount;
   }
   return { entries, expenses, income, plannedIncomeUsed, spent, budgeted, left: income - spent, byCat };
+}
+
+const recById = (id) => state.recurring.find((r) => r.id === id);
+
+function dateInMonth(month, day) {
+  const [y, m] = month.split('-').map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate();
+  return `${month}-${pad(Math.min(day, daysInMonth))}`;
+}
+
+/** Adds each recurring item once per month, from its start month up to the current month. */
+function applyRecurring() {
+  const current = monthKey(new Date());
+  let changed = false;
+  for (const r of state.recurring) {
+    r.generated = r.generated || [];
+    for (let m = r.start; m <= current; m = shiftMonth(m, 1)) {
+      if (r.generated.includes(m)) continue;
+      state.entries.push({
+        id: uid(), created: Date.now(), recurringId: r.id,
+        amount: r.amount, date: dateInMonth(m, r.day), note: r.note,
+        income: r.income, catId: r.income ? null : r.catId
+      });
+      r.generated.push(m);
+      changed = true;
+    }
+  }
+  if (changed) save();
 }
 
 /* ---------- Shared pieces ---------- */
@@ -317,6 +346,26 @@ function renderPlan() {
       ? 'תכננת להוציא יותר ממה שאתה מרוויח. כדאי להוריד חלק מהתקציבים.'
       : 'ההכנסה המתוכננת מוצגת בסקירה עד שתרשום הכנסה בפועל לאותו חודש.'}</p>
 
+    <h2 style="margin-inline-start:4px">🔁 קבועות</h2>
+    <div class="card list">
+      ${state.recurring.map((r) => {
+        const c = catById(r.catId);
+        const icon = r.income ? '💵' : (c ? c.icon : '❔');
+        const color = r.income ? '#34C759' : (c ? c.color : '#8E8E93');
+        const name = r.note || (r.income ? 'הכנסה' : (c ? c.name : 'הוצאה'));
+        return `
+          <button class="list-row" data-action="edit-rec" data-id="${esc(r.id)}">
+            ${catIcon(icon, color)}
+            <div class="grow"><div class="ellipsis">${esc(name)}</div><div class="muted xsmall">כל חודש ב-${r.day}</div></div>
+            <span class="amount num ${r.income ? 'pos' : ''}">${money(r.income ? r.amount : -r.amount, true)}</span>
+          </button>`;
+      }).join('')}
+      <button class="btn-row" data-action="add-rec">＋ הוספת הכנסה / הוצאה קבועה</button>
+    </div>
+    <p class="footnote">${state.recurring.length
+      ? `הכנסות קבועות: ${money(sum(state.recurring.filter((r) => r.income)))} · הוצאות קבועות: ${money(sum(state.recurring.filter((r) => !r.income)))}`
+      : 'למשל משכורת, שכר דירה ומנויים. הן יתווספו אוטומטית בכל חודש.'}</p>
+
     <h2 style="margin-inline-start:4px">קטגוריות</h2>
     <div class="card list">
       ${state.categories.map((c, i) => `
@@ -383,6 +432,7 @@ function renderSettings() {
 }
 
 function renderAll() {
+  applyRecurring();
   renderOverview();
   renderEntries();
   renderPlan();
@@ -416,8 +466,35 @@ function closeSheet() {
   sheet = null;
 }
 
+function typeAndAmountFields(income, amount) {
+  return `
+    <div class="segmented" role="tablist">
+      <button data-action="set-type" data-income="0" class="${income ? '' : 'on'}">הוצאה</button>
+      <button data-action="set-type" data-income="1" class="${income ? 'on' : ''}">הכנסה</button>
+    </div>
+
+    <div class="field-label">סכום</div>
+    <div class="card amount-field">
+      <span>${esc(currencySymbol())}</span>
+      <input id="f-amount" inputmode="decimal" placeholder="0" value="${amount ?? ''}" aria-label="סכום">
+    </div>
+
+    <div id="cat-section" ${income ? 'hidden' : ''}>
+      <div class="field-label">קטגוריה</div>
+      <div class="card">
+        <div class="cat-grid">
+          ${state.categories.map((c) => `
+            <button class="cat-choice ${c.id === sheet.catId ? 'selected' : ''}" data-action="pick-cat" data-id="${esc(c.id)}" style="--sel:${safeColor(c.color)}">
+              ${catIcon(c.icon, c.color)}<span>${esc(c.name)}</span>
+            </button>`).join('')}
+        </div>
+      </div>
+    </div>`;
+}
+
 function openEntrySheet(entry) {
   const defaultDate = ui.month === monthKey(new Date()) ? todayStr() : `${ui.month}-01`;
+  const rec = entry?.recurringId ? recById(entry.recurringId) : null;
   sheet = {
     type: 'entry',
     id: entry?.id || null,
@@ -432,34 +509,17 @@ function openEntrySheet(entry) {
       <button data-action="save-entry" id="save-btn">שמירה</button>
     </div>
 
-    <div class="segmented" role="tablist">
-      <button data-action="set-type" data-income="0" class="${sheet.income ? '' : 'on'}">הוצאה</button>
-      <button data-action="set-type" data-income="1" class="${sheet.income ? 'on' : ''}">הכנסה</button>
-    </div>
-
-    <div class="field-label">סכום</div>
-    <div class="card amount-field">
-      <span>${esc(currencySymbol())}</span>
-      <input id="f-amount" inputmode="decimal" placeholder="0" value="${entry ? entry.amount : ''}" aria-label="סכום">
-    </div>
-
-    <div id="cat-section" ${sheet.income ? 'hidden' : ''}>
-      <div class="field-label">קטגוריה</div>
-      <div class="card">
-        <div class="cat-grid">
-          ${state.categories.map((c) => `
-            <button class="cat-choice ${c.id === sheet.catId ? 'selected' : ''}" data-action="pick-cat" data-id="${esc(c.id)}" style="--sel:${safeColor(c.color)}">
-              ${catIcon(c.icon, c.color)}<span>${esc(c.name)}</span>
-            </button>`).join('')}
-        </div>
-      </div>
-    </div>
+    ${typeAndAmountFields(sheet.income, entry?.amount)}
 
     <div class="field-label">פרטים</div>
     <div class="card list">
       <label class="kv"><span>תאריך</span><input id="f-date" class="date-input" type="date" value="${esc(entry?.date || defaultDate)}" style="width:auto;color:inherit"></label>
       <div class="kv"><input id="f-note" class="text-input" placeholder="הערה (לא חובה)" value="${esc(entry?.note || '')}" maxlength="80"></div>
+      ${entry ? '' : `
+        <label class="kv"><span>🔁 חוזר כל חודש</span><input id="f-repeat" type="checkbox" class="switch"></label>`}
     </div>
+    ${entry ? '' : '<p class="footnote" style="margin-top:-10px">מתאים לשכר דירה, משכורת, מנויים וכו׳. התנועה תתווסף אוטומטית בכל חודש.</p>'}
+    ${rec ? `<p class="footnote" style="margin-top:-10px">🔁 זו תנועה קבועה. שינוי כאן משפיע רק על החודש הזה. <button class="link" data-action="edit-rec" data-id="${esc(rec.id)}">לעריכת התנועה הקבועה</button></p>` : ''}
 
     ${entry ? '<button class="danger-btn" data-action="delete-entry">מחיקת התנועה</button>' : ''}`);
 
@@ -467,9 +527,39 @@ function openEntrySheet(entry) {
   if (!entry) setTimeout(() => $('#f-amount')?.focus(), 300);
 }
 
+function openRecurringSheet(rec) {
+  sheet = {
+    type: 'rec',
+    id: rec?.id || null,
+    income: rec?.income || false,
+    catId: rec?.catId || null
+  };
+
+  openSheet(`
+    <div class="sheet-head">
+      <button data-action="close-sheet">ביטול</button>
+      <strong>${rec ? 'עריכת תנועה קבועה' : 'תנועה קבועה חדשה'}</strong>
+      <button data-action="save-rec" id="save-btn">שמירה</button>
+    </div>
+
+    ${typeAndAmountFields(sheet.income, rec?.amount)}
+
+    <div class="field-label">פרטים</div>
+    <div class="card list">
+      <div class="kv"><input id="f-note" class="text-input" placeholder="שם (למשל: שכר דירה)" value="${esc(rec?.note || '')}" maxlength="80"></div>
+      <label class="kv"><span>יום בחודש</span><input id="f-day" inputmode="numeric" value="${rec?.day || 1}" style="width:60px" aria-label="יום בחודש"></label>
+    </div>
+    <p class="footnote" style="margin-top:-10px">התנועה תתווסף אוטומטית בכל חודש${rec ? '. שינוי הסכום יחול מהחודש הנוכחי והלאה' : ', החל מהחודש הנוכחי'}.</p>
+
+    ${rec ? '<button class="danger-btn" data-action="delete-rec">הפסקת התנועה הקבועה</button>' : ''}`);
+
+  updateEntrySaveState();
+  if (!rec) setTimeout(() => $('#f-amount')?.focus(), 300);
+}
+
 function updateEntrySaveState() {
   const btn = $('#save-btn');
-  if (!btn || !sheet || sheet.type !== 'entry') return;
+  if (!btn || !sheet || (sheet.type !== 'entry' && sheet.type !== 'rec')) return;
   const amount = parseAmount($('#f-amount').value);
   btn.disabled = !(amount > 0 && (sheet.income || sheet.catId));
 }
@@ -488,17 +578,61 @@ function saveEntry() {
     catId: sheet.income ? null : sheet.catId
   };
 
-  if (sheet.id) {
+  const wasNew = !sheet.id;
+  if (!wasNew) {
     Object.assign(state.entries.find((e) => e.id === sheet.id), data);
+  } else if ($('#f-repeat')?.checked) {
+    const month = date.slice(0, 7);
+    const rec = {
+      id: uid(), amount: data.amount, income: data.income, catId: data.catId, note: data.note,
+      day: Number(date.slice(8, 10)), start: month, generated: [month]
+    };
+    state.recurring.push(rec);
+    state.entries.push({ id: uid(), created: Date.now(), recurringId: rec.id, ...data });
+    applyRecurring();
   } else {
     state.entries.push({ id: uid(), created: Date.now(), ...data });
   }
   save();
-  const wasNew = !sheet.id;
   closeSheet();
   if (wasNew && date.slice(0, 7) !== ui.month) ui.month = date.slice(0, 7);
   renderAll();
   toast(wasNew ? 'נשמר ✓' : 'עודכן ✓');
+}
+
+function saveRecurring() {
+  const amount = parseAmount($('#f-amount').value);
+  if (!(amount > 0)) return toast('הזן סכום');
+  if (!sheet.income && !sheet.catId) return toast('בחר קטגוריה');
+  const day = Math.min(Math.max(parseInt($('#f-day').value, 10) || 1, 1), 31);
+  const data = {
+    amount, day,
+    income: sheet.income,
+    catId: sheet.income ? null : sheet.catId,
+    note: $('#f-note').value.trim()
+  };
+  const current = monthKey(new Date());
+
+  if (sheet.id) {
+    const rec = recById(sheet.id);
+    Object.assign(rec, data);
+    // Update this month's and any later generated copies.
+    for (const e of state.entries) {
+      if (e.recurringId === rec.id && e.date.slice(0, 7) >= current) {
+        Object.assign(e, {
+          amount, income: data.income, catId: data.catId, note: data.note,
+          date: dateInMonth(e.date.slice(0, 7), day)
+        });
+      }
+    }
+  } else {
+    state.recurring.push({ id: uid(), ...data, start: current, generated: [] });
+    applyRecurring();
+  }
+  save();
+  closeSheet();
+  renderAll();
+  toast('נשמר ✓');
 }
 
 function openCategorySheet(cat) {
@@ -601,7 +735,7 @@ function importBackup(file) {
       const data = JSON.parse(reader.result);
       if (!isValidState(data)) throw new Error('invalid');
       if (!confirm('השחזור יחליף את כל הנתונים הנוכחיים. להמשיך?')) return;
-      state = { ...defaultState(), ...data };
+      state = { ...defaultState(), recurring: [], ...data };
       save();
       renderAll();
       toast('הנתונים שוחזרו ✓');
@@ -653,6 +787,15 @@ document.addEventListener('click', (ev) => {
       updateEntrySaveState();
       break;
     case 'save-entry': saveEntry(); break;
+    case 'add-rec': openRecurringSheet(null); break;
+    case 'edit-rec': openRecurringSheet(recById(id)); break;
+    case 'save-rec': saveRecurring(); break;
+    case 'delete-rec':
+      if (confirm('להפסיק את התנועה הקבועה? תנועות שכבר נרשמו יישארו.')) {
+        state.recurring = state.recurring.filter((r) => r.id !== sheet.id);
+        save(); closeSheet(); renderAll(); toast('התנועה הקבועה הופסקה');
+      }
+      break;
     case 'delete-entry':
       if (confirm('למחוק את התנועה?')) {
         state.entries = state.entries.filter((e) => e.id !== sheet.id);
@@ -727,6 +870,7 @@ document.addEventListener('keydown', (ev) => {
     ev.target.blur();
     if (sheet.type === 'entry' && !$('#save-btn').disabled) saveEntry();
     if (sheet.type === 'cat' && !$('#save-btn').disabled) saveCategory();
+    if (sheet.type === 'rec' && !$('#save-btn').disabled) saveRecurring();
   }
 });
 
