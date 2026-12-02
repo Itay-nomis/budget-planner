@@ -102,6 +102,169 @@ function save() {
   } catch (_) {
     toast('השמירה נכשלה');
   }
+  scheduleSync();
+}
+
+/* ---------- Cloud sync (private GitHub repo) ---------- */
+
+const SYNC_KEY = 'budget-planner:sync';
+const SYNC_FILE = 'data.json';
+const LIST_FIELDS = ['categories', 'entries', 'recurring'];
+const SCALAR_FIELDS = ['currency', 'plannedIncome'];
+
+let sync = (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (_) { return {}; } })();
+const saveSync = () => { try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); } catch (_) { /* ignore */ } };
+const syncEnabled = () => Boolean(sync.token && sync.repo);
+
+function defaultSyncRepo() {
+  const host = location.hostname;
+  return host.endsWith('.github.io') ? `${host.split('.')[0]}/budget-data` : '';
+}
+
+/** JSON with sorted object keys, so equal data always compares equal. */
+const stable = (v) => JSON.stringify(v, (_k, val) =>
+  val && typeof val === 'object' && !Array.isArray(val)
+    ? Object.keys(val).sort().reduce((o, k) => { o[k] = val[k]; return o; }, {})
+    : val);
+
+const b64encode = (str) => {
+  let bin = '';
+  new TextEncoder().encode(str).forEach((b) => { bin += String.fromCharCode(b); });
+  return btoa(bin);
+};
+const b64decode = (b64) =>
+  new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g, '')), (c) => c.charCodeAt(0)));
+
+/** Three-way merge of a list of {id} items against the last synced base. */
+function mergeList(base = [], local = [], remote = []) {
+  const B = new Map(base.map((x) => [x.id, x]));
+  const L = new Map(local.map((x) => [x.id, x]));
+  const R = new Map(remote.map((x) => [x.id, x]));
+  const merged = new Map();
+  for (const id of new Set([...L.keys(), ...R.keys()])) {
+    const b = B.get(id); const l = L.get(id); const r = R.get(id);
+    if (b) {
+      if (!l || !r) continue; // deleted on one side
+      merged.set(id, stable(l) !== stable(b) ? l : r);
+    } else {
+      merged.set(id, l || r); // added on one side
+    }
+  }
+  const ids = (x) => x.map((i) => i.id).join(',');
+  const orderFrom = ids(local) !== ids(base) ? local : remote;
+  const out = [];
+  for (const item of [...orderFrom, ...local, ...remote]) {
+    if (merged.has(item.id)) { out.push(merged.get(item.id)); merged.delete(item.id); }
+  }
+  return out;
+}
+
+function mergeStates(base, local, remote) {
+  base = base || {};
+  const result = { ...remote, ...local, version: 1 };
+  for (const f of LIST_FIELDS) result[f] = mergeList(base[f] || [], local[f] || [], remote[f] || []);
+  for (const f of SCALAR_FIELDS) {
+    result[f] = stable(local[f]) !== stable(base[f]) ? local[f] : remote[f];
+  }
+  return result;
+}
+
+async function ghContents(options = {}) {
+  return fetch(`https://api.github.com/repos/${sync.repo}/contents/${SYNC_FILE}`, {
+    ...options,
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${sync.token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {})
+    }
+  });
+}
+
+let syncTimer = null;
+let syncing = false;
+let syncAgain = false;
+
+function scheduleSync() {
+  if (!syncEnabled()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, 1500);
+}
+
+async function syncNow() {
+  if (!syncEnabled()) return false;
+  if (syncing) { syncAgain = true; return false; }
+  syncing = true;
+  clearTimeout(syncTimer);
+  updateSyncStatus('מסנכרן…');
+  let ok = false;
+  try {
+    for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+      const res = await ghContents();
+      let remote = null;
+      let sha;
+      if (res.status === 200) {
+        const body = await res.json();
+        sha = body.sha;
+        remote = JSON.parse(b64decode(body.content));
+        if (!isValidState(remote)) throw new Error('invalid');
+      } else if (res.status !== 404) {
+        throw new Error(res.status === 401 || res.status === 403 ? 'auth' : `http ${res.status}`);
+      }
+
+      const base = sync.base ? JSON.parse(sync.base) : null;
+      const merged = remote ? mergeStates(base, state, remote) : state;
+
+      if (!remote || stable(merged) !== stable(remote)) {
+        const put = await ghContents({
+          method: 'PUT',
+          body: JSON.stringify({
+            message: 'Sync from app',
+            content: b64encode(JSON.stringify(merged, null, 1) + '\n'),
+            ...(sha ? { sha } : {})
+          })
+        });
+        if (put.status === 409 || put.status === 422) continue; // changed meanwhile, retry
+        if (put.status === 401 || put.status === 403) throw new Error('auth');
+        if (!put.ok) throw new Error(`http ${put.status}`);
+      }
+
+      const localChanged = stable(merged) !== stable(state);
+      state = merged;
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (_) { /* ignore */ }
+      sync.base = JSON.stringify(merged);
+      sync.lastSync = Date.now();
+      sync.error = null;
+      saveSync();
+      ok = true;
+      if (localChanged) renderAll();
+    }
+    if (!ok) throw new Error('conflict');
+  } catch (err) {
+    sync.error = err.message === 'auth'
+      ? 'הטוקן לא תקין, פג תוקף או שאין לו הרשאה לריפו'
+      : err.message === 'invalid' ? 'קובץ הנתונים בריפו לא תקין' : 'אין חיבור. אנסה שוב אחר כך.';
+    saveSync();
+  } finally {
+    syncing = false;
+    updateSyncStatus();
+    if (syncAgain) { syncAgain = false; scheduleSync(); }
+  }
+  return ok;
+}
+
+function syncStatusText() {
+  if (sync.error) return `⚠️ ${sync.error}`;
+  if (!sync.lastSync) return 'עדיין לא סונכרן';
+  const t = new Date(sync.lastSync);
+  const sameDay = t.toDateString() === new Date().toDateString();
+  return `✓ סונכרן ${sameDay ? 'היום' : t.toLocaleDateString('he-IL')} ב-${t.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+function updateSyncStatus(text) {
+  const el = document.getElementById('sync-status');
+  if (el) el.textContent = text || syncStatusText();
 }
 
 const ui = { tab: 'overview', month: monthKey(new Date()), search: '' };
@@ -148,7 +311,7 @@ function applyRecurring() {
     for (let m = r.start; m <= current; m = shiftMonth(m, 1)) {
       if (r.generated.includes(m)) continue;
       state.entries.push({
-        id: uid(), created: Date.now(), recurringId: r.id,
+        id: `${r.id}-${m}`, created: Date.now(), recurringId: r.id,
         amount: r.amount, date: dateInMonth(m, r.day), note: r.note,
         income: r.income, catId: r.income ? null : r.catId
       });
@@ -414,6 +577,22 @@ function renderSettings() {
         </select>
       </label>
     </div>
+
+    <h2 style="margin-inline-start:4px">☁️ סנכרון</h2>
+    ${syncEnabled() ? `
+      <div class="card list">
+        <div class="kv"><span>ריפו</span><span class="muted" dir="ltr">${esc(sync.repo)}</span></div>
+        <div class="kv"><span id="sync-status" class="small">${esc(syncStatusText())}</span></div>
+        <button class="btn-row" data-action="sync-now">🔄 סנכרון עכשיו</button>
+        <button class="btn-row danger" data-action="sync-disconnect">ניתוק הסנכרון</button>
+      </div>
+      <p class="footnote">הנתונים מסונכרנים לריפו פרטי ב-GitHub, כך ש-Claude יכול להוסיף קבלות ופירוטי אשראי.</p>` : `
+      <div class="card list">
+        <label class="kv"><span>ריפו</span><input id="sync-repo" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(sync.repo || defaultSyncRepo())}" placeholder="owner/budget-data" style="width:60%"></label>
+        <label class="kv"><span>טוקן</span><input id="sync-token" type="password" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="github_pat_…" style="width:60%"></label>
+        <button class="btn-row" data-action="sync-connect">🔗 חיבור</button>
+      </div>
+      <p class="footnote">חבר ריפו פרטי ב-GitHub כדי ש-Claude יוכל להוסיף קבלות ופירוטי אשראי לתקציב. הטוקן נשמר רק במכשיר הזה.</p>`}
 
     <h2 style="margin-inline-start:4px">גיבוי ונתונים</h2>
     <div class="card list">
@@ -787,6 +966,24 @@ document.addEventListener('click', (ev) => {
       updateEntrySaveState();
       break;
     case 'save-entry': saveEntry(); break;
+    case 'sync-connect': {
+      const repo = $('#sync-repo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+      const token = $('#sync-token').value.trim();
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('שם ריפו לא תקין'); break; }
+      if (!token) { toast('הדבק טוקן'); break; }
+      sync = { repo, token };
+      saveSync();
+      toast('מתחבר…');
+      syncNow().then((ok) => {
+        if (!ok) { const err = sync.error; sync = { repo }; saveSync(); toast('החיבור נכשל'); renderSettings(); if (err) setTimeout(() => alert(err), 50); return; }
+        renderSettings(); toast('מחובר ומסונכרן ✓');
+      });
+      break;
+    }
+    case 'sync-now': syncNow().then((ok) => toast(ok ? 'סונכרן ✓' : 'הסנכרון נכשל')); break;
+    case 'sync-disconnect':
+      if (confirm('לנתק את הסנכרון? הנתונים יישארו במכשיר.')) { sync = { repo: sync.repo }; saveSync(); renderSettings(); }
+      break;
     case 'add-rec': openRecurringSheet(null); break;
     case 'edit-rec': openRecurringSheet(recById(id)); break;
     case 'save-rec': saveRecurring(); break;
@@ -875,13 +1072,15 @@ document.addEventListener('keydown', (ev) => {
 });
 
 // Keep "this month" correct if the app stays open past midnight / month change.
-document.addEventListener('visibilitychange', () => { if (!document.hidden) renderAll(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { renderAll(); syncNow(); } });
+window.addEventListener('online', () => syncNow());
 
 /* ---------- Start ---------- */
 
 renderAll();
 switchTab('overview');
 save();
+syncNow();
 
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
