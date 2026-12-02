@@ -176,7 +176,6 @@ async function ghContents(options = {}) {
     headers: {
       Authorization: `Bearer ${sync.token}`,
       Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
       ...(options.body ? { 'Content-Type': 'application/json' } : {})
     }
   });
@@ -193,6 +192,12 @@ async function repoProblem() {
   } catch (_) {
     return 'norepo';
   }
+}
+
+/** Finds a GitHub token inside any pasted text (ignores spaces, line breaks, quotes). */
+function extractToken(text) {
+  const m = String(text || '').replace(/\s/g, '').match(/(github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})/);
+  return m ? m[1] : '';
 }
 
 let syncTimer = null;
@@ -609,10 +614,11 @@ function renderSettings() {
       <p class="footnote">הנתונים מסונכרנים לריפו פרטי ב-GitHub, כך ש-Claude יכול להוסיף קבלות ופירוטי אשראי.</p>` : `
       <div class="card list">
         <label class="kv"><span>ריפו</span><input id="sync-repo" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(sync.repo || defaultSyncRepo())}" placeholder="owner/budget-data" style="width:60%"></label>
+        <button class="btn-row" data-action="sync-paste" style="font-weight:600">📋 הדבקת הטוקן והתחברות</button>
         <label class="kv"><span>טוקן</span><input id="sync-token" type="password" dir="ltr" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="github_pat_…" style="width:60%"></label>
         <button class="btn-row" data-action="sync-connect">🔗 חיבור</button>
       </div>
-      <p class="footnote">חבר ריפו פרטי ב-GitHub כדי ש-Claude יוכל להוסיף קבלות ופירוטי אשראי לתקציב. הטוקן נשמר רק במכשיר הזה.</p>`}
+      <p class="footnote">העתק את הטוקן (לחיצה ארוכה ← העתק) ולחץ על ״הדבקת הטוקן והתחברות״. אפשר גם להדביק אותו בשדה ולחץ ״חיבור״.<br>חבר ריפו פרטי ב-GitHub כדי ש-Claude יוכל להוסיף קבלות ופירוטי אשראי לתקציב. הטוקן נשמר רק במכשיר הזה.</p>`}
 
     <h2 style="margin-inline-start:4px">גיבוי ונתונים</h2>
     <div class="card list">
@@ -986,9 +992,18 @@ document.addEventListener('click', (ev) => {
       updateEntrySaveState();
       break;
     case 'save-entry': saveEntry(); break;
+    case 'sync-paste':
+      if (!navigator.clipboard || !navigator.clipboard.readText) { toast('הדבק את הטוקן בשדה'); break; }
+      navigator.clipboard.readText().then((text) => {
+        const found = extractToken(text);
+        if (!found) { toast('לא נמצא טוקן בהעתקה'); return; }
+        $('#sync-token').value = found;
+        document.querySelector('[data-action="sync-connect"]').click();
+      }).catch(() => toast('הדבק את הטוקן בשדה'));
+      break;
     case 'sync-connect': {
       const repo = $('#sync-repo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
-      const token = $('#sync-token').value.trim();
+      const token = extractToken($('#sync-token').value) || $('#sync-token').value.replace(/\s/g, '');
       if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('שם ריפו לא תקין'); break; }
       if (!token) { toast('הדבק טוקן'); break; }
       sync = { repo, token };
