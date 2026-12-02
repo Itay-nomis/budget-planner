@@ -1,0 +1,745 @@
+'use strict';
+
+/* ---------- Constants ---------- */
+
+const STORE_KEY = 'budget-planner:v1';
+
+const PALETTE = ['#4F8EF7', '#34C759', '#FF9F0A', '#FF453A', '#AF52DE', '#5E5CE6',
+  '#FF375F', '#30B0C7', '#A2845E', '#64D2FF', '#FFD60A', '#8E8E93'];
+
+const EMOJIS = ['🏠', '🛒', '🚗', '⚡', '🍽️', '❤️', '🎬', '🛍️', '💰', '📦', '✈️', '🎁', '🎓', '🐾',
+  '👕', '📱', '🌐', '🏋️', '💊', '👶', '🎮', '📚', '🔧', '💳', '☕', '⛽', '🏦', '🧾'];
+
+const CURRENCIES = ['ILS', 'USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'CHF'];
+
+const DEFAULT_CATEGORIES = [
+  ['דיור', '🏠', '#4F8EF7', 5000],
+  ['סופר', '🛒', '#34C759', 2000],
+  ['תחבורה', '🚗', '#FF9F0A', 800],
+  ['חשבונות', '⚡', '#FFD60A', 700],
+  ['מסעדות', '🍽️', '#FF375F', 600],
+  ['בריאות', '❤️', '#FF453A', 300],
+  ['בילויים', '🎬', '#AF52DE', 500],
+  ['קניות', '🛍️', '#5E5CE6', 500],
+  ['חיסכון', '💰', '#30B0C7', 1500],
+  ['אחר', '📦', '#8E8E93', 300]
+];
+
+const ICON = {
+  chevRight: '<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  chevLeft: '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+};
+
+/* ---------- Helpers ---------- */
+
+const $ = (sel) => document.querySelector(sel);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const pad = (n) => String(n).padStart(2, '0');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#8E8E93');
+const sum = (list) => list.reduce((t, e) => t + e.amount, 0);
+const parseAmount = (v) => {
+  const n = parseFloat(String(v).replace(/[^\d.,-]/g, '').replace(',', '.'));
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+};
+
+const monthKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+const todayStr = () => { const d = new Date(); return `${monthKey(d)}-${pad(d.getDate())}`; };
+const shiftMonth = (key, n) => { const [y, m] = key.split('-').map(Number); return monthKey(new Date(y, m - 1 + n, 1)); };
+const monthTitle = (key) => { const [y, m] = key.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('he-IL', { month: 'long', year: 'numeric' }); };
+const dayTitle = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('he-IL', { weekday: 'long', day: 'numeric', month: 'long' }); };
+
+const formatters = {};
+function money(value, signed = false) {
+  const key = state.currency + (signed ? ':s' : '');
+  if (!formatters[key]) {
+    formatters[key] = new Intl.NumberFormat('he-IL', {
+      style: 'currency', currency: state.currency,
+      minimumFractionDigits: 0, maximumFractionDigits: 2,
+      signDisplay: signed ? 'exceptZero' : 'auto'
+    });
+  }
+  return formatters[key].format(value);
+}
+
+function currencySymbol() {
+  const part = new Intl.NumberFormat('he-IL', { style: 'currency', currency: state.currency })
+    .formatToParts(0).find((p) => p.type === 'currency');
+  return part ? part.value : state.currency;
+}
+
+/* ---------- State ---------- */
+
+function defaultState() {
+  return {
+    version: 1,
+    currency: 'ILS',
+    plannedIncome: 0,
+    categories: DEFAULT_CATEGORIES.map(([name, icon, color, limit]) => ({ id: uid(), name, icon, color, limit })),
+    entries: []
+  };
+}
+
+function isValidState(s) {
+  return s && Array.isArray(s.categories) && Array.isArray(s.entries);
+}
+
+function loadState() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORE_KEY));
+    if (isValidState(parsed)) return parsed;
+  } catch (_) { /* fall through */ }
+  return defaultState();
+}
+
+let state = loadState();
+
+function save() {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(state));
+  } catch (_) {
+    toast('השמירה נכשלה');
+  }
+}
+
+const ui = { tab: 'overview', month: monthKey(new Date()), search: '' };
+let sheet = null; // state of the open bottom sheet
+
+const catById = (id) => state.categories.find((c) => c.id === id);
+
+function monthEntries(key = ui.month) {
+  return state.entries
+    .filter((e) => e.date.slice(0, 7) === key)
+    .sort((a, b) => b.date.localeCompare(a.date) || (b.created || 0) - (a.created || 0));
+}
+
+function monthStats(key) {
+  const entries = monthEntries(key);
+  const expenses = entries.filter((e) => !e.income);
+  const actualIncome = sum(entries.filter((e) => e.income));
+  const plannedIncomeUsed = actualIncome === 0;
+  const income = plannedIncomeUsed ? state.plannedIncome : actualIncome;
+  const spent = sum(expenses);
+  const budgeted = state.categories.reduce((t, c) => t + c.limit, 0);
+  const byCat = {};
+  for (const e of expenses) {
+    const k = catById(e.catId) ? e.catId : 'none';
+    byCat[k] = (byCat[k] || 0) + e.amount;
+  }
+  return { entries, expenses, income, plannedIncomeUsed, spent, budgeted, left: income - spent, byCat };
+}
+
+/* ---------- Shared pieces ---------- */
+
+const catIcon = (icon, color, cls = '') =>
+  `<span class="cat-icon ${cls}" style="background:${safeColor(color)}">${esc(icon)}</span>`;
+
+function monthSwitcher() {
+  const isCurrent = ui.month === monthKey(new Date());
+  return `
+    <div class="month-switcher">
+      <button class="circle" data-action="prev-month" aria-label="חודש קודם">${ICON.chevRight}</button>
+      <div class="month-title">
+        <strong>${monthTitle(ui.month)}</strong>
+        ${isCurrent ? '' : '<button class="link" data-action="this-month">חזרה לחודש הנוכחי</button>'}
+      </div>
+      <button class="circle" data-action="next-month" aria-label="חודש הבא">${ICON.chevLeft}</button>
+    </div>`;
+}
+
+function entryRow(e) {
+  const c = catById(e.catId);
+  const icon = e.income ? '💵' : (c ? c.icon : '❔');
+  const color = e.income ? '#34C759' : (c ? c.color : '#8E8E93');
+  const subtitle = e.income ? 'הכנסה' : (c ? c.name : 'ללא קטגוריה');
+  const title = e.note || subtitle;
+  return `
+    <button class="entry-row" data-action="edit-entry" data-id="${esc(e.id)}">
+      ${catIcon(icon, color)}
+      <div class="grow">
+        <div class="ellipsis">${esc(title)}</div>
+        <div class="muted xsmall">${esc(subtitle)}</div>
+      </div>
+      <div class="amount num ${e.income ? 'pos' : ''}">${money(e.income ? e.amount : -e.amount, true)}</div>
+    </button>`;
+}
+
+function categoryProgress(c, spent) {
+  const ratio = c.limit > 0 ? spent / c.limit : (spent > 0 ? 1 : 0);
+  const color = ratio > 1 ? 'var(--red)' : ratio > 0.85 ? 'var(--orange)' : safeColor(c.color);
+  const remaining = c.limit - spent;
+  return `
+    <div class="cat-row">
+      ${catIcon(c.icon, c.color)}
+      <div class="grow">
+        <div class="row-between">
+          <strong class="small ellipsis">${esc(c.name)}</strong>
+          <span class="muted xsmall num">${money(spent)} מתוך ${money(c.limit)}</span>
+        </div>
+        <div class="bar thin"><span style="width:${Math.min(ratio, 1) * 100}%;background:${color}"></span></div>
+        ${c.limit > 0 ? `<div class="xsmall ${remaining < 0 ? 'neg' : 'muted'}">${remaining >= 0 ? `נשארו ${money(remaining)}` : `חריגה של ${money(-remaining)}`}</div>` : ''}
+      </div>
+    </div>`;
+}
+
+function donut(slices, total) {
+  const r = 70;
+  const C = 2 * Math.PI * r;
+  const gap = slices.length > 1 ? 2.5 : 0;
+  let offset = 0;
+  const arcs = slices.map((s) => {
+    const len = (s.amount / total) * C;
+    const arc = `<circle r="${r}" cx="90" cy="90" fill="none" stroke="${safeColor(s.color)}" stroke-width="26"
+      stroke-dasharray="${Math.max(len - gap, 0.01)} ${C}" stroke-dashoffset="${-offset}"/>`;
+    offset += len;
+    return arc;
+  }).join('');
+  return `<svg class="donut" viewBox="0 0 180 180" aria-hidden="true"><g transform="rotate(-90 90 90)">${arcs}</g></svg>`;
+}
+
+/* ---------- Tabs ---------- */
+
+function renderOverview() {
+  const s = monthStats(ui.month);
+  const used = s.budgeted > 0 ? s.spent / s.budgeted : 0;
+  const slices = Object.entries(s.byCat).map(([id, amount]) => {
+    const c = catById(id);
+    return { name: c ? c.name : 'ללא קטגוריה', color: c ? c.color : '#8E8E93', amount };
+  }).sort((a, b) => b.amount - a.amount);
+
+  const stat = (label, value, color) => `
+    <div class="stat"><div class="label">${label}</div><div class="value num" style="color:${color}">${money(value)}</div></div>`;
+
+  $('#tab-overview').innerHTML = `
+    <header class="large-title"><h1>סקירה</h1></header>
+    ${monthSwitcher()}
+    <div class="card summary">
+      <div class="muted small">נשאר להוציא</div>
+      <div class="big num ${s.left < 0 ? 'neg' : ''}">${money(s.left)}</div>
+      <div class="bar"><span style="width:${Math.min(used, 1) * 100}%;background:${used > 1 ? 'var(--red)' : 'var(--accent)'}"></span></div>
+      <div class="muted xsmall">${s.budgeted > 0 ? `נוצלו ${Math.round(used * 100)}% מהתקציב` : 'הגדר תקציבים בלשונית תכנון'}</div>
+      <div class="stats">
+        ${stat(s.plannedIncomeUsed ? 'הכנסה (מתוכננת)' : 'הכנסה', s.income, 'var(--green)')}
+        ${stat('הוצאות', s.spent, 'var(--orange)')}
+        ${stat('מתוקצב', s.budgeted, 'var(--blue)')}
+      </div>
+    </div>
+
+    ${s.spent > 0 ? `
+      <div class="card">
+        <h2>הוצאות לפי קטגוריה</h2>
+        <div class="donut-wrap">
+          ${donut(slices, s.spent)}
+          <div class="donut-center"><span class="muted xsmall">הוצאות</span><strong class="num">${money(s.spent)}</strong></div>
+        </div>
+        <div class="legend">
+          ${slices.map((sl) => `<div><i style="background:${safeColor(sl.color)}"></i><span>${esc(sl.name)}</span><span class="muted num">${Math.round((sl.amount / s.spent) * 100)}%</span></div>`).join('')}
+        </div>
+      </div>` : ''}
+
+    <div class="card">
+      <h2>תקציבים</h2>
+      ${state.categories.length
+        ? state.categories.map((c) => categoryProgress(c, s.byCat[c.id] || 0)).join('')
+        : '<p class="muted">אין קטגוריות עדיין. אפשר להוסיף בלשונית תכנון.</p>'}
+    </div>
+
+    <div class="card">
+      <h2>תנועות אחרונות</h2>
+      ${s.entries.length
+        ? `<div class="rows">${s.entries.slice(0, 5).map(entryRow).join('')}</div>`
+        : '<p class="muted">אין תנועות החודש. לחץ על + כדי להוסיף.</p>'}
+    </div>`;
+}
+
+function renderEntries() {
+  $('#tab-entries').innerHTML = `
+    <header class="large-title"><h1>תנועות</h1></header>
+    ${monthSwitcher()}
+    <input class="search" id="search" type="search" placeholder="חיפוש לפי הערה או קטגוריה" value="${esc(ui.search)}" autocomplete="off">
+    <div id="entries-list"></div>`;
+  renderEntriesList();
+}
+
+function renderEntriesList() {
+  const all = monthEntries();
+  const q = ui.search.trim().toLowerCase();
+  const list = q
+    ? all.filter((e) => (e.note || '').toLowerCase().includes(q) || (catById(e.catId)?.name || '').toLowerCase().includes(q))
+    : all;
+
+  const container = $('#entries-list');
+  if (!list.length) {
+    container.innerHTML = `
+      <div class="empty">
+        <div class="emoji">${q ? '🔍' : '🧾'}</div>
+        <strong>${q ? 'אין תוצאות' : 'אין תנועות'}</strong>
+        ${q ? 'נסה חיפוש אחר.' : 'לחץ על + כדי להוסיף הכנסה או הוצאה.'}
+      </div>`;
+    return;
+  }
+
+  const groups = [];
+  for (const e of list) {
+    const last = groups[groups.length - 1];
+    if (last && last.day === e.date) last.items.push(e);
+    else groups.push({ day: e.date, items: [e] });
+  }
+
+  container.innerHTML = `
+    <div class="card list">
+      <div class="kv"><span>הכנסות</span><strong class="num pos">${money(sum(list.filter((e) => e.income)))}</strong></div>
+      <div class="kv"><span>הוצאות</span><strong class="num">${money(sum(list.filter((e) => !e.income)))}</strong></div>
+    </div>
+    ${groups.map((g) => `
+      <div class="group-title">${dayTitle(g.day)}</div>
+      <div class="card list">${g.items.map(entryRow).join('')}</div>`).join('')}`;
+}
+
+function renderPlan() {
+  const total = state.categories.reduce((t, c) => t + c.limit, 0);
+  const unallocated = state.plannedIncome - total;
+  const last = state.categories.length - 1;
+
+  $('#tab-plan').innerHTML = `
+    <header class="large-title"><h1>תכנון</h1></header>
+    <div class="card list">
+      <label class="kv"><span>הכנסה חודשית</span>
+        <input id="planned-income" inputmode="decimal" placeholder="0" value="${state.plannedIncome || ''}" aria-label="הכנסה חודשית">
+      </label>
+      <div class="kv"><span>סה״כ מתוקצב</span><span class="num">${money(total)}</span></div>
+      <div class="kv"><span>לא מוקצה</span><strong class="num" style="color:${!state.plannedIncome ? 'var(--muted)' : unallocated < 0 ? 'var(--red)' : 'var(--green)'}">${state.plannedIncome ? money(unallocated) : '—'}</strong></div>
+    </div>
+    <p class="footnote">${!state.plannedIncome
+      ? 'הזן את ההכנסה החודשית שלך כדי לראות כמה נשאר להקצות.'
+      : unallocated < 0
+      ? 'תכננת להוציא יותר ממה שאתה מרוויח. כדאי להוריד חלק מהתקציבים.'
+      : 'ההכנסה המתוכננת מוצגת בסקירה עד שתרשום הכנסה בפועל לאותו חודש.'}</p>
+
+    <h2 style="margin-inline-start:4px">קטגוריות</h2>
+    <div class="card list">
+      ${state.categories.map((c, i) => `
+        <div class="list-row">
+          <button class="grow" data-action="edit-cat" data-id="${esc(c.id)}" style="display:flex;align-items:center;gap:12px;text-align:start">
+            ${catIcon(c.icon, c.color)}
+            <span class="grow ellipsis">${esc(c.name)}</span>
+            <span class="muted num">${money(c.limit)}</span>
+          </button>
+          <div class="row-actions">
+            <button class="mini" data-action="move-cat" data-id="${esc(c.id)}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="הזזה למעלה">▲</button>
+            <button class="mini" data-action="move-cat" data-id="${esc(c.id)}" data-dir="1" ${i === last ? 'disabled' : ''} aria-label="הזזה למטה">▼</button>
+          </div>
+        </div>`).join('')}
+      <button class="btn-row" data-action="add-cat">＋ הוספת קטגוריה</button>
+    </div>`;
+}
+
+function isStandalone() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+function renderSettings() {
+  const options = CURRENCIES.includes(state.currency) ? CURRENCIES : [state.currency, ...CURRENCIES];
+  const currencyName = (code) => {
+    try { return new Intl.DisplayNames(['he'], { type: 'currency' }).of(code); } catch (_) { return code; }
+  };
+
+  $('#tab-settings').innerHTML = `
+    <header class="large-title"><h1>הגדרות</h1></header>
+
+    ${isStandalone() ? '' : `
+      <div class="card">
+        <h2>📲 הוספה למסך הבית</h2>
+        <ol class="install-steps">
+          <li>פתח את הדף הזה ב-<strong>Safari</strong>.</li>
+          <li>לחץ על כפתור <strong>השיתוף</strong> (ריבוע עם חץ למעלה).</li>
+          <li>בחר <strong>״הוסף למסך הבית״</strong> ולחץ <strong>הוסף</strong>.</li>
+        </ol>
+      </div>`}
+
+    <div class="card list">
+      <label class="kv"><span>מטבע</span>
+        <select id="currency">
+          ${options.map((c) => `<option value="${esc(c)}" ${c === state.currency ? 'selected' : ''}>${esc(currencyName(c))} (${esc(c)})</option>`).join('')}
+        </select>
+      </label>
+    </div>
+
+    <h2 style="margin-inline-start:4px">גיבוי ונתונים</h2>
+    <div class="card list">
+      <button class="btn-row" data-action="backup">💾 גיבוי נתונים (קובץ)</button>
+      <button class="btn-row" data-action="restore">📂 שחזור מגיבוי</button>
+      <button class="btn-row" data-action="export-csv" ${state.entries.length ? '' : 'disabled'}>📊 ייצוא תנועות ל-CSV</button>
+    </div>
+    <p class="footnote">הנתונים נשמרים רק במכשיר הזה. כדאי לגבות מדי פעם.</p>
+
+    <div class="card list">
+      <button class="btn-row danger" data-action="erase-entries">🗑️ מחיקת כל התנועות</button>
+      <button class="btn-row danger" data-action="reset-all">↺ איפוס מלא של האפליקציה</button>
+    </div>
+
+    <p class="footnote" style="text-align:center;margin-top:8px">מתכנן תקציב · ${state.entries.length} תנועות</p>`;
+}
+
+function renderAll() {
+  renderOverview();
+  renderEntries();
+  renderPlan();
+  renderSettings();
+}
+
+function switchTab(tab) {
+  ui.tab = tab;
+  document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.id === `tab-${tab}`));
+  document.querySelectorAll('#tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $('#fab').classList.toggle('hidden', !(tab === 'overview' || tab === 'entries'));
+  window.scrollTo(0, 0);
+}
+
+/* ---------- Bottom sheets ---------- */
+
+function openSheet(html) {
+  const el = $('#sheet');
+  el.innerHTML = html;
+  el.hidden = false;
+  $('#overlay').hidden = false;
+  document.body.classList.add('sheet-open');
+  el.scrollTop = 0;
+}
+
+function closeSheet() {
+  $('#sheet').hidden = true;
+  $('#overlay').hidden = true;
+  $('#sheet').innerHTML = '';
+  document.body.classList.remove('sheet-open');
+  sheet = null;
+}
+
+function openEntrySheet(entry) {
+  const defaultDate = ui.month === monthKey(new Date()) ? todayStr() : `${ui.month}-01`;
+  sheet = {
+    type: 'entry',
+    id: entry?.id || null,
+    income: entry?.income || false,
+    catId: entry?.catId || null
+  };
+
+  openSheet(`
+    <div class="sheet-head">
+      <button data-action="close-sheet">ביטול</button>
+      <strong>${entry ? 'עריכת תנועה' : 'תנועה חדשה'}</strong>
+      <button data-action="save-entry" id="save-btn">שמירה</button>
+    </div>
+
+    <div class="segmented" role="tablist">
+      <button data-action="set-type" data-income="0" class="${sheet.income ? '' : 'on'}">הוצאה</button>
+      <button data-action="set-type" data-income="1" class="${sheet.income ? 'on' : ''}">הכנסה</button>
+    </div>
+
+    <div class="field-label">סכום</div>
+    <div class="card amount-field">
+      <span>${esc(currencySymbol())}</span>
+      <input id="f-amount" inputmode="decimal" placeholder="0" value="${entry ? entry.amount : ''}" aria-label="סכום">
+    </div>
+
+    <div id="cat-section" ${sheet.income ? 'hidden' : ''}>
+      <div class="field-label">קטגוריה</div>
+      <div class="card">
+        <div class="cat-grid">
+          ${state.categories.map((c) => `
+            <button class="cat-choice ${c.id === sheet.catId ? 'selected' : ''}" data-action="pick-cat" data-id="${esc(c.id)}" style="--sel:${safeColor(c.color)}">
+              ${catIcon(c.icon, c.color)}<span>${esc(c.name)}</span>
+            </button>`).join('')}
+        </div>
+      </div>
+    </div>
+
+    <div class="field-label">פרטים</div>
+    <div class="card list">
+      <label class="kv"><span>תאריך</span><input id="f-date" class="date-input" type="date" value="${esc(entry?.date || defaultDate)}" style="width:auto;color:inherit"></label>
+      <div class="kv"><input id="f-note" class="text-input" placeholder="הערה (לא חובה)" value="${esc(entry?.note || '')}" maxlength="80"></div>
+    </div>
+
+    ${entry ? '<button class="danger-btn" data-action="delete-entry">מחיקת התנועה</button>' : ''}`);
+
+  updateEntrySaveState();
+  if (!entry) setTimeout(() => $('#f-amount')?.focus(), 300);
+}
+
+function updateEntrySaveState() {
+  const btn = $('#save-btn');
+  if (!btn || !sheet || sheet.type !== 'entry') return;
+  const amount = parseAmount($('#f-amount').value);
+  btn.disabled = !(amount > 0 && (sheet.income || sheet.catId));
+}
+
+function saveEntry() {
+  const amount = parseAmount($('#f-amount').value);
+  const date = $('#f-date').value || todayStr();
+  if (!(amount > 0)) return toast('הזן סכום');
+  if (!sheet.income && !sheet.catId) return toast('בחר קטגוריה');
+
+  const data = {
+    amount,
+    date,
+    note: $('#f-note').value.trim(),
+    income: sheet.income,
+    catId: sheet.income ? null : sheet.catId
+  };
+
+  if (sheet.id) {
+    Object.assign(state.entries.find((e) => e.id === sheet.id), data);
+  } else {
+    state.entries.push({ id: uid(), created: Date.now(), ...data });
+  }
+  save();
+  const wasNew = !sheet.id;
+  closeSheet();
+  if (wasNew && date.slice(0, 7) !== ui.month) ui.month = date.slice(0, 7);
+  renderAll();
+  toast(wasNew ? 'נשמר ✓' : 'עודכן ✓');
+}
+
+function openCategorySheet(cat) {
+  sheet = {
+    type: 'cat',
+    id: cat?.id || null,
+    icon: cat?.icon || EMOJIS[1],
+    color: cat?.color || PALETTE[state.categories.length % PALETTE.length]
+  };
+
+  openSheet(`
+    <div class="sheet-head">
+      <button data-action="close-sheet">ביטול</button>
+      <strong>${cat ? 'עריכת קטגוריה' : 'קטגוריה חדשה'}</strong>
+      <button data-action="save-cat" id="save-btn" ${cat ? '' : 'disabled'}>שמירה</button>
+    </div>
+
+    <div class="center" id="cat-preview">${catIcon(sheet.icon, sheet.color, 'lg')}</div>
+
+    <div class="field-label">שם</div>
+    <div class="card"><input id="f-name" class="text-input" placeholder="לדוגמה: סופר" value="${esc(cat?.name || '')}" maxlength="30"></div>
+
+    <div class="field-label">תקציב חודשי</div>
+    <div class="card amount-field">
+      <span>${esc(currencySymbol())}</span>
+      <input id="f-limit" inputmode="decimal" placeholder="0" value="${cat ? cat.limit : ''}" aria-label="תקציב חודשי" style="font-size:28px">
+    </div>
+
+    <div class="field-label">צבע</div>
+    <div class="card"><div class="swatches">
+      ${PALETTE.map((c) => `<button class="swatch" data-action="pick-color" data-color="${c}" style="background:${c}" aria-label="צבע">${c === sheet.color ? '✓' : ''}</button>`).join('')}
+    </div></div>
+
+    <div class="field-label">סמל</div>
+    <div class="card"><div class="emoji-grid">
+      ${EMOJIS.map((e) => `<button class="emoji-choice ${e === sheet.icon ? 'selected' : ''}" data-action="pick-emoji" data-emoji="${e}">${e}</button>`).join('')}
+    </div></div>
+
+    ${cat ? '<button class="danger-btn" data-action="delete-cat">מחיקת הקטגוריה</button>' : ''}`);
+
+  if (!cat) setTimeout(() => $('#f-name')?.focus(), 300);
+}
+
+function refreshCategoryPreview() {
+  $('#cat-preview').innerHTML = catIcon(sheet.icon, sheet.color, 'lg');
+  document.querySelectorAll('.swatch').forEach((b) => { b.textContent = b.dataset.color === sheet.color ? '✓' : ''; });
+  document.querySelectorAll('.emoji-choice').forEach((b) => b.classList.toggle('selected', b.dataset.emoji === sheet.icon));
+}
+
+function saveCategory() {
+  const name = $('#f-name').value.trim();
+  if (!name) return toast('הזן שם');
+  const limit = Math.max(parseAmount($('#f-limit').value) || 0, 0);
+  if (sheet.id) {
+    Object.assign(catById(sheet.id), { name, limit, icon: sheet.icon, color: sheet.color });
+  } else {
+    state.categories.push({ id: uid(), name, limit, icon: sheet.icon, color: sheet.color });
+  }
+  save();
+  closeSheet();
+  renderAll();
+}
+
+/* ---------- Files ---------- */
+
+async function shareOrDownload(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const file = new File([blob], filename, { type: mime });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: filename });
+      return;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function makeCSV() {
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = [['תאריך', 'סוג', 'קטגוריה', 'סכום', 'הערה'].join(',')];
+  [...state.entries].sort((a, b) => a.date.localeCompare(b.date)).forEach((e) => {
+    rows.push([e.date, e.income ? 'הכנסה' : 'הוצאה', q(e.income ? '' : catById(e.catId)?.name || ''), e.amount.toFixed(2), q(e.note)].join(','));
+  });
+  return '﻿' + rows.join('\n'); // BOM so Excel shows Hebrew correctly
+}
+
+function importBackup(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(reader.result);
+      if (!isValidState(data)) throw new Error('invalid');
+      if (!confirm('השחזור יחליף את כל הנתונים הנוכחיים. להמשיך?')) return;
+      state = { ...defaultState(), ...data };
+      save();
+      renderAll();
+      toast('הנתונים שוחזרו ✓');
+    } catch (_) {
+      toast('קובץ גיבוי לא תקין');
+    }
+  };
+  reader.readAsText(file);
+}
+
+/* ---------- Toast ---------- */
+
+let toastTimer;
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 1800);
+}
+
+/* ---------- Events ---------- */
+
+document.addEventListener('click', (ev) => {
+  const tabBtn = ev.target.closest('#tabbar button');
+  if (tabBtn) return switchTab(tabBtn.dataset.tab);
+
+  const el = ev.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  const { action, id } = el.dataset;
+
+  switch (action) {
+    case 'prev-month': ui.month = shiftMonth(ui.month, -1); renderOverview(); renderEntries(); break;
+    case 'next-month': ui.month = shiftMonth(ui.month, 1); renderOverview(); renderEntries(); break;
+    case 'this-month': ui.month = monthKey(new Date()); renderOverview(); renderEntries(); break;
+
+    case 'add-entry': openEntrySheet(null); break;
+    case 'edit-entry': openEntrySheet(state.entries.find((e) => e.id === id)); break;
+    case 'close-sheet': closeSheet(); break;
+    case 'set-type':
+      sheet.income = el.dataset.income === '1';
+      document.querySelectorAll('.segmented button').forEach((b) => b.classList.toggle('on', b === el));
+      $('#cat-section').hidden = sheet.income;
+      updateEntrySaveState();
+      break;
+    case 'pick-cat':
+      sheet.catId = id;
+      document.querySelectorAll('.cat-choice').forEach((b) => b.classList.toggle('selected', b === el));
+      updateEntrySaveState();
+      break;
+    case 'save-entry': saveEntry(); break;
+    case 'delete-entry':
+      if (confirm('למחוק את התנועה?')) {
+        state.entries = state.entries.filter((e) => e.id !== sheet.id);
+        save(); closeSheet(); renderAll(); toast('נמחק');
+      }
+      break;
+
+    case 'add-cat': openCategorySheet(null); break;
+    case 'edit-cat': openCategorySheet(catById(id)); break;
+    case 'pick-color': sheet.color = el.dataset.color; refreshCategoryPreview(); break;
+    case 'pick-emoji': sheet.icon = el.dataset.emoji; refreshCategoryPreview(); break;
+    case 'save-cat': saveCategory(); break;
+    case 'delete-cat':
+      if (confirm('למחוק את הקטגוריה? התנועות שלה יישארו ללא קטגוריה.')) {
+        state.categories = state.categories.filter((c) => c.id !== sheet.id);
+        save(); closeSheet(); renderAll();
+      }
+      break;
+    case 'move-cat': {
+      const i = state.categories.findIndex((c) => c.id === id);
+      const j = i + Number(el.dataset.dir);
+      if (i < 0 || j < 0 || j >= state.categories.length) break;
+      [state.categories[i], state.categories[j]] = [state.categories[j], state.categories[i]];
+      save(); renderAll();
+      break;
+    }
+
+    case 'backup':
+      shareOrDownload(`budget-backup-${todayStr()}.json`, JSON.stringify(state, null, 2), 'application/json');
+      break;
+    case 'restore': $('#import-file').click(); break;
+    case 'export-csv': shareOrDownload(`budget-transactions-${todayStr()}.csv`, makeCSV(), 'text/csv'); break;
+    case 'erase-entries':
+      if (confirm('למחוק את כל התנועות? הקטגוריות והתכנון יישמרו. אי אפשר לבטל.')) {
+        state.entries = []; save(); renderAll(); toast('התנועות נמחקו');
+      }
+      break;
+    case 'reset-all':
+      if (confirm('לאפס את האפליקציה? כל הנתונים יימחקו ויוחזרו קטגוריות ברירת המחדל.')) {
+        state = defaultState(); save(); renderAll(); toast('האפליקציה אופסה');
+      }
+      break;
+  }
+});
+
+$('#overlay').addEventListener('click', closeSheet);
+
+document.addEventListener('input', (ev) => {
+  if (ev.target.id === 'search') { ui.search = ev.target.value; renderEntriesList(); }
+  if (ev.target.id === 'f-amount') updateEntrySaveState();
+  if (ev.target.id === 'f-name' && sheet?.type === 'cat') $('#save-btn').disabled = !ev.target.value.trim();
+});
+
+document.addEventListener('change', (ev) => {
+  if (ev.target.id === 'planned-income') {
+    state.plannedIncome = Math.max(parseAmount(ev.target.value) || 0, 0);
+    save(); renderAll();
+  }
+  if (ev.target.id === 'currency') {
+    state.currency = ev.target.value;
+    save(); renderAll();
+  }
+  if (ev.target.id === 'import-file' && ev.target.files[0]) {
+    importBackup(ev.target.files[0]);
+    ev.target.value = '';
+  }
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && sheet) closeSheet();
+  if (ev.key === 'Enter' && sheet && ev.target.tagName === 'INPUT') {
+    ev.target.blur();
+    if (sheet.type === 'entry' && !$('#save-btn').disabled) saveEntry();
+    if (sheet.type === 'cat' && !$('#save-btn').disabled) saveCategory();
+  }
+});
+
+// Keep "this month" correct if the app stays open past midnight / month change.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) renderAll(); });
+
+/* ---------- Start ---------- */
+
+renderAll();
+switchTab('overview');
+save();
+
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
