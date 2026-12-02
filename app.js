@@ -47,6 +47,21 @@ const parseAmount = (v) => {
 const monthKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
 const todayStr = () => { const d = new Date(); return `${monthKey(d)}-${pad(d.getDate())}`; };
 const shiftMonth = (key, n) => { const [y, m] = key.split('-').map(Number); return monthKey(new Date(y, m - 1 + n, 1)); };
+/* A "budget month" can start on any day (e.g. the 10th, when the salary arrives).
+   It is named after the calendar month it starts in: with start day 10, "December" = 10.12 – 9.1. */
+const startDay = () => Math.min(Math.max(parseInt(state.monthStartDay, 10) || 1, 1), 28);
+const periodOf = (dateStr) => {
+  const key = dateStr.slice(0, 7);
+  return Number(dateStr.slice(8, 10)) >= startDay() ? key : shiftMonth(key, -1);
+};
+const currentPeriod = () => periodOf(todayStr());
+function periodRange(key) {
+  const sd = startDay();
+  if (sd === 1) return '';
+  const [y, m] = key.split('-').map(Number);
+  const fmt = (d) => d.toLocaleDateString('he-IL', { day: 'numeric', month: 'numeric' });
+  return `מ-${fmt(new Date(y, m - 1, sd))} עד ${fmt(new Date(y, m, sd - 1))}`;
+}
 const monthTitle = (key) => { const [y, m] = key.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('he-IL', { month: 'long', year: 'numeric' }); };
 const dayTitle = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('he-IL', { weekday: 'long', day: 'numeric', month: 'long' }); };
 
@@ -76,6 +91,7 @@ function defaultState() {
     version: 1,
     currency: 'ILS',
     plannedIncome: 0,
+    monthStartDay: 1,
     categories: DEFAULT_CATEGORIES.map(([name, icon, color, limit]) => ({ id: uid(), name, icon, color, limit })),
     entries: [],
     recurring: []
@@ -110,7 +126,7 @@ function save() {
 const SYNC_KEY = 'budget-planner:sync';
 const SYNC_FILE = 'data.json';
 const LIST_FIELDS = ['categories', 'entries', 'recurring'];
-const SCALAR_FIELDS = ['currency', 'plannedIncome'];
+const SCALAR_FIELDS = ['currency', 'plannedIncome', 'monthStartDay'];
 
 let sync = (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (_) { return {}; } })();
 const saveSync = () => { try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); } catch (_) { /* ignore */ } };
@@ -251,7 +267,9 @@ async function syncNow() {
       }
 
       const localChanged = stable(merged) !== stable(state);
+      const startDayChanged = (merged.monthStartDay || 1) !== (state.monthStartDay || 1);
       state = merged;
+      if (startDayChanged) ui.month = currentPeriod();
       try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (_) { /* ignore */ }
       sync.base = JSON.stringify(merged);
       sync.lastSync = Date.now();
@@ -292,14 +310,14 @@ function updateSyncStatus(text) {
   if (el) el.textContent = text || syncStatusText();
 }
 
-const ui = { tab: 'overview', month: monthKey(new Date()), search: '' };
+const ui = { tab: 'overview', month: currentPeriod(), search: '' };
 let sheet = null; // state of the open bottom sheet
 
 const catById = (id) => state.categories.find((c) => c.id === id);
 
 function monthEntries(key = ui.month) {
   return state.entries
-    .filter((e) => e.date.slice(0, 7) === key)
+    .filter((e) => periodOf(e.date) === key)
     .sort((a, b) => b.date.localeCompare(a.date) || (b.created || 0) - (a.created || 0));
 }
 
@@ -329,7 +347,7 @@ function dateInMonth(month, day) {
 
 /** Adds each recurring item once per month, from its start month up to the current month. */
 function applyRecurring() {
-  const current = monthKey(new Date());
+  const current = startDay() > 1 ? shiftMonth(currentPeriod(), 1) : monthKey(new Date());
   let changed = false;
   for (const r of state.recurring) {
     r.generated = r.generated || [];
@@ -353,12 +371,14 @@ const catIcon = (icon, color, cls = '') =>
   `<span class="cat-icon ${cls}" style="background:${safeColor(color)}">${esc(icon)}</span>`;
 
 function monthSwitcher() {
-  const isCurrent = ui.month === monthKey(new Date());
+  const isCurrent = ui.month === currentPeriod();
+  const range = periodRange(ui.month);
   return `
     <div class="month-switcher">
       <button class="circle" data-action="prev-month" aria-label="חודש קודם">${ICON.chevRight}</button>
       <div class="month-title">
         <strong>${monthTitle(ui.month)}</strong>
+        ${range ? `<span class="muted xsmall" dir="rtl">${range}</span>` : ''}
         ${isCurrent ? '' : '<button class="link" data-action="this-month">חזרה לחודש הנוכחי</button>'}
       </div>
       <button class="circle" data-action="next-month" aria-label="חודש הבא">${ICON.chevLeft}</button>
@@ -426,7 +446,7 @@ function renderOverview() {
   }).sort((a, b) => b.amount - a.amount);
 
   const stat = (label, value, color) => `
-    <div class="stat"><div class="label">${label}</div><div class="value num" style="color:${color}">${money(value)}</div></div>`;
+    <div class="stat"><div class="label">${label}</div><div class="value num" style="color:${color}">${money(Math.round(value))}</div></div>`;
 
   $('#tab-overview').innerHTML = `
     <header class="large-title"><h1>סקירה</h1></header>
@@ -601,7 +621,13 @@ function renderSettings() {
           ${options.map((c) => `<option value="${esc(c)}" ${c === state.currency ? 'selected' : ''}>${esc(currencyName(c))} (${esc(c)})</option>`).join('')}
         </select>
       </label>
+      <label class="kv"><span>חודש התקציב מתחיל ב-</span>
+        <select id="month-start">
+          ${Array.from({ length: 28 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${d === startDay() ? 'selected' : ''}>${d === 1 ? '1 (חודש קלנדרי)' : d + ' בחודש'}</option>`).join('')}
+        </select>
+      </label>
     </div>
+    <p class="footnote">למשל 10, אם המשכורת והחיוב באשראי הם ב-10 לחודש.</p>
 
     <h2 style="margin-inline-start:4px">☁️ סנכרון</h2>
     ${syncEnabled() ? `
@@ -698,7 +724,7 @@ function typeAndAmountFields(income, amount) {
 }
 
 function openEntrySheet(entry) {
-  const defaultDate = ui.month === monthKey(new Date()) ? todayStr() : `${ui.month}-01`;
+  const defaultDate = ui.month === currentPeriod() ? todayStr() : `${ui.month}-${pad(startDay())}`;
   const rec = entry?.recurringId ? recById(entry.recurringId) : null;
   sheet = {
     type: 'entry',
@@ -800,7 +826,7 @@ function saveEntry() {
   }
   save();
   closeSheet();
-  if (wasNew && date.slice(0, 7) !== ui.month) ui.month = date.slice(0, 7);
+  if (wasNew && periodOf(date) !== ui.month) ui.month = periodOf(date);
   renderAll();
   toast(wasNew ? 'נשמר ✓' : 'עודכן ✓');
 }
@@ -975,7 +1001,7 @@ document.addEventListener('click', (ev) => {
   switch (action) {
     case 'prev-month': ui.month = shiftMonth(ui.month, -1); renderOverview(); renderEntries(); break;
     case 'next-month': ui.month = shiftMonth(ui.month, 1); renderOverview(); renderEntries(); break;
-    case 'this-month': ui.month = monthKey(new Date()); renderOverview(); renderEntries(); break;
+    case 'this-month': ui.month = currentPeriod(); renderOverview(); renderEntries(); break;
 
     case 'add-entry': openEntrySheet(null); break;
     case 'edit-entry': openEntrySheet(state.entries.find((e) => e.id === id)); break;
@@ -1085,6 +1111,12 @@ document.addEventListener('change', (ev) => {
   if (ev.target.id === 'planned-income') {
     state.plannedIncome = Math.max(parseAmount(ev.target.value) || 0, 0);
     save(); renderAll();
+  }
+  if (ev.target.id === 'month-start') {
+    state.monthStartDay = Number(ev.target.value);
+    ui.month = currentPeriod();
+    save(); renderAll();
+    toast(state.monthStartDay === 1 ? 'חודש קלנדרי' : `חודש התקציב: מה-${state.monthStartDay} עד ה-${state.monthStartDay - 1}`);
   }
   if (ev.target.id === 'currency') {
     state.currency = ev.target.value;
