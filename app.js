@@ -182,6 +182,19 @@ async function ghContents(options = {}) {
   });
 }
 
+/** After a 404 on write: is the repo invisible to this token? */
+async function repoProblem() {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${sync.repo}`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${sync.token}`, Accept: 'application/vnd.github+json' }
+    });
+    return res.status === 404 ? 'norepo' : res.status === 401 ? 'auth' : 'write';
+  } catch (_) {
+    return 'norepo';
+  }
+}
+
 let syncTimer = null;
 let syncing = false;
 let syncAgain = false;
@@ -210,7 +223,7 @@ async function syncNow() {
         remote = JSON.parse(b64decode(body.content));
         if (!isValidState(remote)) throw new Error('invalid');
       } else if (res.status !== 404) {
-        throw new Error(res.status === 401 || res.status === 403 ? 'auth' : `http ${res.status}`);
+        throw new Error(res.status === 401 ? 'auth' : `http ${res.status}`);
       }
 
       const base = sync.base ? JSON.parse(sync.base) : null;
@@ -226,7 +239,9 @@ async function syncNow() {
           })
         });
         if (put.status === 409 || put.status === 422) continue; // changed meanwhile, retry
-        if (put.status === 401 || put.status === 403) throw new Error('auth');
+        if (put.status === 401) throw new Error('auth');
+        if (put.status === 403) throw new Error('write');
+        if (put.status === 404) throw new Error(await repoProblem());
         if (!put.ok) throw new Error(`http ${put.status}`);
       }
 
@@ -242,9 +257,14 @@ async function syncNow() {
     }
     if (!ok) throw new Error('conflict');
   } catch (err) {
-    sync.error = err.message === 'auth'
-      ? 'הטוקן לא תקין, פג תוקף או שאין לו הרשאה לריפו'
-      : err.message === 'invalid' ? 'קובץ הנתונים בריפו לא תקין' : 'אין חיבור. אנסה שוב אחר כך.';
+    const messages = {
+      auth: 'הטוקן לא תקין או שפג תוקפו. ודא שהעתקת את כולו (מתחיל ב-github_pat_).',
+      write: 'לטוקן אין הרשאת כתיבה. ב-Permissions צריך Contents: Read and write.',
+      norepo: `הטוקן לא רואה את הריפו ${sync.repo}. ודא שבחרת אותו ב-Repository access של הטוקן ושהשם נכון.`,
+      invalid: 'קובץ הנתונים בריפו לא תקין.'
+    };
+    sync.error = messages[err.message]
+      || (err instanceof TypeError ? 'אין חיבור לאינטרנט. אנסה שוב אחר כך.' : `שגיאה מ-GitHub (${err.message}).`);
     saveSync();
   } finally {
     syncing = false;
