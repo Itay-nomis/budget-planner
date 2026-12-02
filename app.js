@@ -404,20 +404,203 @@ function entryRow(e) {
 
 function categoryProgress(c, spent) {
   const ratio = c.limit > 0 ? spent / c.limit : (spent > 0 ? 1 : 0);
-  const color = ratio > 1 ? 'var(--red)' : ratio > 0.85 ? 'var(--orange)' : safeColor(c.color);
+  const color = ratio > 1 ? 'var(--red)' : ratio > 0.85 ? 'var(--orange)' : 'var(--accent)';
   const remaining = c.limit - spent;
   return `
-    <div class="cat-row">
+    <button class="cat-row tappable" data-action="open-cat" data-id="${esc(c.id)}">
       ${catIcon(c.icon, c.color)}
       <div class="grow">
         <div class="row-between">
           <strong class="small ellipsis">${esc(c.name)}</strong>
-          <span class="muted xsmall num">${money(spent)} מתוך ${money(c.limit)}</span>
+          <span class="muted xsmall num">${money(Math.round(spent))} מתוך ${money(c.limit)}</span>
         </div>
         <div class="bar thin"><span style="width:${Math.min(ratio, 1) * 100}%;background:${color}"></span></div>
-        ${c.limit > 0 ? `<div class="xsmall ${remaining < 0 ? 'neg' : 'muted'}">${remaining >= 0 ? `נשארו ${money(remaining)}` : `חריגה של ${money(-remaining)}`}</div>` : ''}
+        ${c.limit > 0 ? `<div class="xsmall ${remaining < 0 ? 'neg' : 'muted'}">${remaining >= 0 ? `נשארו ${money(Math.round(remaining))}` : `⚠️ חריגה של ${money(Math.round(-remaining))}`}</div>` : ''}
       </div>
-    </div>`;
+      <span class="chev" aria-hidden="true">‹</span>
+    </button>`;
+}
+
+/* ---------- Insights ---------- */
+
+const DAY = 86400000;
+
+function periodBounds(key) {
+  const [y, m] = key.split('-').map(Number);
+  const sd = startDay();
+  return { start: new Date(y, m - 1, sd), end: new Date(y, m, sd) };
+}
+
+/** Days left, daily allowance and an end-of-month forecast for the current budget month. */
+function pace(s) {
+  if (ui.month !== currentPeriod()) return null;
+  const { start, end } = periodBounds(ui.month);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const total = Math.round((end - start) / DAY);
+  const elapsed = Math.round((today - start) / DAY) + 1;
+  const daysLeft = Math.max(total - elapsed + 1, 1);
+  const fixed = sum(s.expenses.filter((e) => e.recurringId));
+  const variable = sum(s.expenses.filter((e) => !e.recurringId));
+  const forecast = elapsed >= 5 ? s.income - (fixed + (variable / elapsed) * total) : null;
+  return { daysLeft, perDay: s.left / daysLeft, forecast };
+}
+
+/** The last `count` budget months up to the current one, starting where data starts. */
+function recentPeriods(count = 6) {
+  const first = state.entries.reduce((min, e) => {
+    const p = periodOf(e.date);
+    return !min || p < min ? p : min;
+  }, null);
+  const out = [];
+  for (let k = currentPeriod(), i = 0; i < count; i++, k = shiftMonth(k, -1)) {
+    if (first && k < first) break;
+    out.unshift(k);
+  }
+  return out;
+}
+
+const shortMonth = (key) => {
+  const [y, m] = key.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString('he-IL', { month: 'short' }).replace('׳', '');
+};
+
+/**
+ * Single-series bar chart with an optional dashed reference line (income or budget).
+ * Bars over the reference turn red; the selected bar shows its value.
+ */
+function barChart(items, { ref = 0, refLabel = '', selected, action }) {
+  const W = 320, H = 168, top = 22, bottom = 24, left = 6, right = 6;
+  const max = Math.max(ref, ...items.map((i) => i.value), 1) * 1.12;
+  const plotH = H - top - bottom;
+  const slot = (W - left - right) / items.length;
+  const bw = Math.min(34, slot - 10);
+  const y = (v) => top + plotH - (v / max) * plotH;
+  const bars = items.map((it, i) => {
+    const x = left + slot * i + (slot - bw) / 2;
+    const h = Math.max((it.value / max) * plotH, it.value > 0 ? 3 : 0);
+    const r = Math.min(4, h);
+    const yTop = top + plotH - h;
+    const over = ref > 0 && it.value > ref;
+    const fill = over ? 'var(--red)' : 'var(--accent)';
+    const isSel = it.key === selected;
+    const path = h > 0
+      ? `M${x},${top + plotH} V${yTop + r} Q${x},${yTop} ${x + r},${yTop} H${x + bw - r} Q${x + bw},${yTop} ${x + bw},${yTop + r} V${top + plotH} Z`
+      : '';
+    return `
+      <g class="bar-g" data-action="${action}" data-key="${it.key}" role="button" aria-label="${esc(it.label)}: ${esc(money(Math.round(it.value)))}">
+        <rect x="${left + slot * i}" y="0" width="${slot}" height="${H}" fill="transparent"/>
+        <path d="${path}" fill="${fill}" opacity="${isSel ? 1 : 0.55}"/>
+        ${isSel ? `<text x="${x + bw / 2}" y="${Math.max(yTop - 6, 12)}" text-anchor="middle" class="chart-value">${Math.round(it.value).toLocaleString('he-IL')}</text>` : ''}
+        <text x="${x + bw / 2}" y="${H - 6}" text-anchor="middle" class="chart-axis ${isSel ? 'sel' : ''}">${esc(it.label)}</text>
+      </g>`;
+  }).join('');
+  const refLine = ref > 0 ? `
+    <line x1="${left}" x2="${W - right}" y1="${y(ref)}" y2="${y(ref)}" class="chart-ref"><title>${esc(refLabel)}</title></line>` : '';
+  return `<svg class="bar-chart" viewBox="0 0 ${W} ${H}" direction="ltr">
+    <line x1="${left}" x2="${W - right}" y1="${top + plotH}" y2="${top + plotH}" class="chart-base"/>
+    ${refLine}${bars}</svg>`;
+}
+
+function topMerchants(expenses, limit = 5) {
+  const map = new Map();
+  for (const e of expenses) {
+    if (e.recurringId) continue;
+    const name = (e.note || catById(e.catId)?.name || 'ללא שם').trim();
+    const cur = map.get(name) || { name, total: 0, count: 0 };
+    cur.total += e.amount; cur.count += 1;
+    map.set(name, cur);
+  }
+  return [...map.values()].sort((a, b) => b.total - a.total).slice(0, limit);
+}
+
+function merchantRows(list) {
+  const max = list[0]?.total || 1;
+  return list.map((m) => `
+    <button class="merchant-row" data-action="find-merchant" data-name="${esc(m.name)}">
+      <div class="row-between">
+        <span class="ellipsis small">${esc(m.name)}</span>
+        <strong class="num small">${money(Math.round(m.total))}</strong>
+      </div>
+      <div class="row-between xsmall muted">
+        <div class="bar thin grow" style="margin:4px 0 0"><span style="width:${(m.total / max) * 100}%;background:var(--accent)"></span></div>
+        <span style="min-width:62px;text-align:left">${m.count === 1 ? 'פעם אחת' : `${m.count} פעמים`}</span>
+      </div>
+    </button>`).join('');
+}
+
+/* ---------- Category detail sheet ---------- */
+
+function categoryPeriodEntries(catId, key) {
+  return monthEntries(key).filter((e) => !e.income && (catId === 'none' ? !catById(e.catId) : e.catId === catId));
+}
+
+function openCategoryDetail(catId) {
+  sheet = { type: 'cat-detail', catId, sel: ui.month };
+  renderCategoryDetail();
+}
+
+function renderCategoryDetail() {
+  const { catId } = sheet;
+  const c = catById(catId) || { id: 'none', name: 'ללא קטגוריה', icon: '❔', color: '#8E8E93', limit: 0 };
+  const entries = categoryPeriodEntries(catId, ui.month);
+  const spent = sum(entries);
+  const ratio = c.limit > 0 ? spent / c.limit : 0;
+  const color = ratio > 1 ? 'var(--red)' : ratio > 0.85 ? 'var(--orange)' : 'var(--accent)';
+
+  const periods = recentPeriods(6);
+  if (!periods.includes(ui.month)) periods.push(ui.month);
+  const series = periods.map((k) => ({ key: k, label: shortMonth(k), value: sum(categoryPeriodEntries(catId, k)) }));
+  const prev = series.filter((x) => x.key < ui.month);
+  const last3 = prev.slice(-3);
+  const avg = last3.length ? sum(last3.map((x) => ({ amount: x.value }))) / last3.length : 0;
+  const prevVal = prev.length ? prev[prev.length - 1].value : null;
+  const diff = prevVal ? Math.round(((spent - prevVal) / prevVal) * 100) : null;
+  const merchants = topMerchants(entries, 4);
+
+  openSheet(`
+    <div class="sheet-head">
+      <button data-action="close-sheet">סגירה</button>
+      <strong>${esc(c.name)}</strong>
+      ${catById(catId) ? `<button data-action="edit-cat" data-id="${esc(catId)}">עריכה</button>` : '<span style="min-width:60px"></span>'}
+    </div>
+
+    <div class="card">
+      <div style="display:flex;gap:14px;align-items:center">
+        ${catIcon(c.icon, c.color, 'md')}
+        <div class="grow">
+          <div class="muted xsmall">${monthTitle(ui.month)}</div>
+          <div class="detail-big num">${money(Math.round(spent))}</div>
+          ${c.limit > 0 ? `<div class="xsmall muted">מתוך תקציב של ${money(c.limit)}</div>` : ''}
+        </div>
+      </div>
+      ${c.limit > 0 ? `
+        <div class="bar" style="margin-top:12px"><span style="width:${Math.min(ratio, 1) * 100}%;background:${color}"></span></div>
+        <div class="xsmall ${spent > c.limit ? 'neg' : 'muted'}">${spent <= c.limit ? `נשארו ${money(Math.round(c.limit - spent))} (${Math.round(ratio * 100)}%)` : `⚠️ חריגה של ${money(Math.round(spent - c.limit))}`}</div>` : ''}
+      <div class="mini-stats">
+        <div><span class="muted xsmall">ממוצע 3 חודשים</span><strong class="num">${avg ? money(Math.round(avg)) : '—'}</strong></div>
+        <div><span class="muted xsmall">לעומת חודש קודם</span><strong class="num ${diff > 0 ? 'neg' : diff < 0 ? 'pos' : ''}">${diff === null ? '—' : `${diff > 0 ? '▲' : diff < 0 ? '▼' : ''} ${Math.abs(diff)}%`}</strong></div>
+        <div><span class="muted xsmall">תנועות</span><strong class="num">${entries.length}</strong></div>
+      </div>
+    </div>
+
+    ${series.length > 1 ? `
+      <div class="field-label">הוצאות ב${esc(c.name)} לפי חודש</div>
+      <div class="card chart-card">
+        ${barChart(series, { ref: c.limit, refLabel: c.limit ? `תקציב ${money(c.limit)}` : '', selected: sheet.sel, action: 'cat-bar' })}
+        <div class="xsmall muted chart-note">${c.limit ? `<span class="dash"></span> תקציב ${money(c.limit)} · אדום = מעל התקציב<br>` : ''}לחץ על עמודה כדי לראות את הסכום</div>
+      </div>` : ''}
+
+    ${merchants.length > 1 ? `
+      <div class="field-label">איפה הכי הרבה</div>
+      <div class="card list">${merchantRows(merchants)}</div>` : ''}
+
+    <div class="field-label">התנועות ב${monthTitle(ui.month)}</div>
+    <div class="card list">
+      ${entries.length ? entries.map(entryRow).join('') : '<p class="muted small" style="margin:12px 0">אין הוצאות בקטגוריה החודש.</p>'}
+    </div>
+
+    ${catById(catId) ? `<button class="primary-btn" data-action="add-entry-cat" data-id="${esc(catId)}">＋ הוספת הוצאה ב${esc(c.name)}</button>` : ''}`);
+  $('#sheet').scrollTop = sheet.scroll || 0;
 }
 
 function donut(slices, total) {
@@ -442,8 +625,12 @@ function renderOverview() {
   const used = s.budgeted > 0 ? s.spent / s.budgeted : 0;
   const slices = Object.entries(s.byCat).map(([id, amount]) => {
     const c = catById(id);
-    return { name: c ? c.name : 'ללא קטגוריה', color: c ? c.color : '#8E8E93', amount };
+    return { id, name: c ? c.name : 'ללא קטגוריה', color: c ? c.color : '#8E8E93', amount };
   }).sort((a, b) => b.amount - a.amount);
+  const p = pace(s);
+  const periods = recentPeriods(6);
+  const trend = periods.map((k) => ({ key: k, label: shortMonth(k), value: monthStats(k).spent }));
+  const merchants = topMerchants(s.expenses);
 
   const stat = (label, value, color) => `
     <div class="stat"><div class="label">${label}</div><div class="value num" style="color:${color}">${money(Math.round(value))}</div></div>`;
@@ -456,6 +643,12 @@ function renderOverview() {
       <div class="big num ${s.left < 0 ? 'neg' : ''}">${money(s.left)}</div>
       <div class="bar"><span style="width:${Math.min(used, 1) * 100}%;background:${used > 1 ? 'var(--red)' : 'var(--accent)'}"></span></div>
       <div class="muted xsmall">${s.budgeted > 0 ? `נוצלו ${Math.round(used * 100)}% מהתקציב` : 'הגדר תקציבים בלשונית תכנון'}</div>
+      ${p ? `
+        <div class="pace">
+          <div><span class="muted xsmall">נשארו</span><strong class="num">${p.daysLeft} ${p.daysLeft === 1 ? 'יום' : 'ימים'}</strong></div>
+          <div><span class="muted xsmall">אפשר להוציא ליום</span><strong class="num ${p.perDay < 0 ? 'neg' : ''}">${money(Math.round(Math.max(p.perDay, 0)))}</strong></div>
+          ${p.forecast !== null ? `<div><span class="muted xsmall">צפי לסוף החודש</span><strong class="num ${p.forecast < 0 ? 'neg' : 'pos'}">${money(Math.round(p.forecast), true)}</strong></div>` : ''}
+        </div>` : ''}
       <div class="stats">
         ${stat(s.plannedIncomeUsed ? 'הכנסה (מתוכננת)' : 'הכנסה', s.income, 'var(--green)')}
         ${stat('הוצאות', s.spent, 'var(--orange)')}
@@ -471,12 +664,25 @@ function renderOverview() {
           <div class="donut-center"><span class="muted xsmall">הוצאות</span><strong class="num">${money(s.spent)}</strong></div>
         </div>
         <div class="legend">
-          ${slices.map((sl) => `<div><i style="background:${safeColor(sl.color)}"></i><span>${esc(sl.name)}</span><span class="muted num">${Math.round((sl.amount / s.spent) * 100)}%</span></div>`).join('')}
+          ${slices.map((sl) => `<button data-action="open-cat" data-id="${esc(sl.id)}"><i style="background:${safeColor(sl.color)}"></i><span>${esc(sl.name)}</span><span class="muted num">${Math.round((sl.amount / s.spent) * 100)}%</span></button>`).join('')}
         </div>
       </div>` : ''}
 
+    ${trend.length > 1 ? `
+      <div class="card chart-card">
+        <h2>הוצאות לפי חודש</h2>
+        ${barChart(trend, { ref: s.income, refLabel: `הכנסה ${money(Math.round(s.income))}`, selected: ui.month, action: 'trend-bar' })}
+        <div class="xsmall muted chart-note"><span class="dash"></span> הכנסה ${money(Math.round(s.income))} · אדום = הוצאת יותר מההכנסה<br>לחץ על חודש כדי לעבור אליו</div>
+      </div>` : ''}
+
+    ${merchants.length > 1 ? `
+      <div class="card">
+        <h2>איפה הכסף הולך</h2>
+        <div class="rows">${merchantRows(merchants)}</div>
+      </div>` : ''}
+
     <div class="card">
-      <h2>תקציבים</h2>
+      <h2>תקציבים <span class="muted xsmall" style="font-weight:400">· לחץ על קטגוריה לפירוט</span></h2>
       ${state.categories.length
         ? state.categories.map((c) => categoryProgress(c, s.byCat[c.id] || 0)).join('')
         : '<p class="muted">אין קטגוריות עדיין. אפשר להוסיף בלשונית תכנון.</p>'}
@@ -723,14 +929,14 @@ function typeAndAmountFields(income, amount) {
     </div>`;
 }
 
-function openEntrySheet(entry) {
+function openEntrySheet(entry, presetCatId = null) {
   const defaultDate = ui.month === currentPeriod() ? todayStr() : `${ui.month}-${pad(startDay())}`;
   const rec = entry?.recurringId ? recById(entry.recurringId) : null;
   sheet = {
     type: 'entry',
     id: entry?.id || null,
     income: entry?.income || false,
-    catId: entry?.catId || null
+    catId: entry?.catId || presetCatId || null
   };
 
   openSheet(`
@@ -1004,6 +1210,18 @@ document.addEventListener('click', (ev) => {
     case 'this-month': ui.month = currentPeriod(); renderOverview(); renderEntries(); break;
 
     case 'add-entry': openEntrySheet(null); break;
+    case 'add-entry-cat': openEntrySheet(null, id); break;
+    case 'open-cat': openCategoryDetail(id); break;
+    case 'cat-bar':
+      sheet.sel = el.dataset.key; sheet.scroll = $('#sheet').scrollTop; renderCategoryDetail();
+      break;
+    case 'trend-bar': ui.month = el.dataset.key; renderOverview(); renderEntries(); break;
+    case 'find-merchant':
+      closeSheet();
+      ui.search = el.dataset.name;
+      renderEntries();
+      switchTab('entries');
+      break;
     case 'edit-entry': openEntrySheet(state.entries.find((e) => e.id === id)); break;
     case 'close-sheet': closeSheet(); break;
     case 'set-type':

@@ -281,3 +281,40 @@ body.sheet-open { overflow: hidden; }
 }
 .kv .switch:checked { background: var(--green); }
 .kv .switch:checked::after { transform: translateX(20px); }
+
+/* Tappable category rows */
+.cat-row.tappable { width: 100%; text-align: start; border-radius: 12px; }
+.cat-row.tappable:active { background: var(--fill); }
+.chev { color: var(--muted); font-size: 22px; line-height: 38px; opacity: .6; }
+.legend button { display: flex; align-items: center; gap: 6px; font-size: 13px; min-width: 0; text-align: start; }
+.legend button span:nth-of-type(1) { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Daily pace */
+.pace { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding: 10px 12px; border-radius: 14px; background: var(--fill); }
+.pace div, .mini-stats div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pace strong { font-size: 15px; white-space: nowrap; }
+
+/* Charts */
+.chart-card { padding-bottom: 10px; }
+.bar-chart { width: 100%; height: auto; display: block; overflow: visible; }
+.bar-chart text { font-family: inherit; }
+.chart-axis { font-size: 11px; fill: var(--muted); }
+.chart-axis.sel { fill: var(--text); font-weight: 700; }
+.chart-value { font-size: 11.5px; font-weight: 700; fill: var(--text); }
+.chart-base { stroke: var(--separator); stroke-width: 1; }
+.chart-ref { stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 4 4; }
+.chart-ref-label { font-size: 10.5px; fill: var(--muted); }
+.bar-g { cursor: pointer; }
+.chart-note { text-align: center; margin-top: 4px; }
+
+/* Merchants */
+.merchant-row { display: block; width: 100%; text-align: start; padding: 9px 0; }
+.merchant-row + .merchant-row { border-top: 1px solid var(--separator); }
+
+/* Category detail */
+.cat-icon.md { width: 56px; height: 56px; border-radius: 16px; font-size: 30px; }
+.detail-big { font-size: 30px; font-weight: 800; letter-spacing: -0.02em; }
+.mini-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--separator); }
+.mini-stats strong { font-size: 15px; }
+.primary-btn { width: 100%; background: var(--accent); color: #fff; border-radius: 14px; padding: 14px; font-size: 17px; font-weight: 600; margin-top: 4px; }
+.dash { display: inline-block; width: 16px; border-top: 1.5px dashed var(--muted); vertical-align: middle; margin-inline-end: 2px; }
