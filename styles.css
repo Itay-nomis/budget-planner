@@ -318,3 +318,16 @@ body.sheet-open { overflow: hidden; }
 .mini-stats strong { font-size: 15px; }
 .primary-btn { width: 100%; background: var(--accent); color: #fff; border-radius: 14px; padding: 14px; font-size: 17px; font-weight: 600; margin-top: 4px; }
 .dash { display: inline-block; width: 16px; border-top: 1.5px dashed var(--muted); vertical-align: middle; margin-inline-end: 2px; }
+
+/* Quick add chips */
+.chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 14px; margin: 0 -2px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.chips::-webkit-scrollbar { display: none; }
+.chip { flex: none; background: var(--card); border: 1.5px solid transparent; border-radius: 99px; padding: 8px 14px; font-size: 15px; white-space: nowrap; }
+.chip.on { border-color: var(--accent); color: var(--accent); }
+.chip:active { transform: scale(.96); }
+
+/* Subscriptions */
+.subs-total { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.subs-total div { display: flex; flex-direction: column; gap: 2px; }
+.subs-total strong { font-size: 18px; }
+.chip { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }

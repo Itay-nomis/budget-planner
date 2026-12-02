@@ -1,5 +1,5 @@
 // Network first (so updates arrive immediately), cache as offline fallback.
-const CACHE = 'budget-planner-v8';
+const CACHE = 'budget-planner-v9';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png'

@@ -528,6 +528,53 @@ function merchantRows(list) {
     </button>`).join('');
 }
 
+/* ---------- Subscriptions & quick add ---------- */
+
+const merchantKey = (note) => String(note || '').replace(/\s*\(.*\)\s*$/, '').trim().toLowerCase();
+const median = (xs) => { const a = [...xs].sort((x, y) => x - y); const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
+
+/**
+ * Charges from the same merchant, about once a month, with a steady amount
+ * (at least 3 budget months, each within 15% of the typical amount).
+ * Items already set up as fixed (recurring) payments are listed separately and skipped here.
+ */
+function detectSubscriptions() {
+  const fixedNotes = new Set(state.recurring.map((r) => merchantKey(r.note)));
+  const groups = new Map();
+  for (const e of state.entries) {
+    if (e.income || e.recurringId || !e.note) continue;
+    const key = merchantKey(e.note);
+    if (fixedNotes.has(key)) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(e);
+  }
+  const subs = [];
+  for (const list of groups.values()) {
+    const periods = new Set(list.map((e) => periodOf(e.date)));
+    if (periods.size < 3 || list.length > periods.size * 1.5) continue;
+    const typical = median(list.map((e) => e.amount));
+    if (!list.every((e) => Math.abs(e.amount - typical) <= typical * 0.15)) continue;
+    const last = list.reduce((a, b) => (a.date > b.date ? a : b));
+    subs.push({ name: last.note.replace(/\s*\(.*\)\s*$/, ''), monthly: typical, months: periods.size, last: last.date, catId: last.catId });
+  }
+  return subs.sort((a, b) => b.monthly - a.monthly);
+}
+
+/** Most frequent expenses of the last 90 days, for one-tap filling of a new entry. */
+function quickPicks(limit = 8) {
+  const since = new Date(Date.now() - 90 * DAY).toISOString().slice(0, 10);
+  const map = new Map();
+  for (const e of state.entries) {
+    if (e.income || e.recurringId || !e.note || e.date < since || !catById(e.catId)) continue;
+    const key = merchantKey(e.note);
+    const cur = map.get(key) || { note: e.note.replace(/\s*\(.*\)\s*$/, ''), catId: e.catId, count: 0, last: '' };
+    cur.count += 1;
+    if (e.date >= cur.last) { cur.last = e.date; cur.catId = e.catId; }
+    map.set(key, cur);
+  }
+  return [...map.values()].filter((x) => x.count >= 2).sort((a, b) => b.count - a.count).slice(0, limit);
+}
+
 /* ---------- Category detail sheet ---------- */
 
 function categoryPeriodEntries(catId, key) {
@@ -780,6 +827,31 @@ function renderPlan() {
       ? `הכנסות קבועות: ${money(sum(state.recurring.filter((r) => r.income)))} · הוצאות קבועות: ${money(sum(state.recurring.filter((r) => !r.income)))}`
       : 'למשל משכורת, שכר דירה ומנויים. הן יתווספו אוטומטית בכל חודש.'}</p>
 
+    ${(() => {
+      const subs = detectSubscriptions();
+      if (!subs.length) return '';
+      const monthly = subs.reduce((t, x) => t + x.monthly, 0);
+      return `
+        <h2 style="margin-inline-start:4px">📺 מנויים שזיהיתי</h2>
+        <div class="card subs-total">
+          <div><span class="muted xsmall">בחודש</span><strong class="num">${money(Math.round(monthly))}</strong></div>
+          <div><span class="muted xsmall">בשנה</span><strong class="num">${money(Math.round(monthly * 12))}</strong></div>
+          <div><span class="muted xsmall">מנויים</span><strong class="num">${subs.length}</strong></div>
+        </div>
+        <div class="card list">
+          ${subs.map((x) => {
+            const c = catById(x.catId);
+            return `
+              <button class="list-row" data-action="find-merchant" data-name="${esc(x.name)}">
+                ${catIcon(c ? c.icon : '🔁', c ? c.color : '#8E8E93')}
+                <div class="grow"><div class="ellipsis">${esc(x.name)}</div><div class="muted xsmall">${money(Math.round(x.monthly * 12))} בשנה · אחרון ${x.last.slice(8, 10)}.${x.last.slice(5, 7)}</div></div>
+                <span class="amount num">${money(x.monthly)}</span>
+              </button>`;
+          }).join('')}
+        </div>
+        <p class="footnote">חיובים שחוזרים כל חודש באותו סכום בערך. לחץ כדי לראות את כל החיובים. שווה לבדוק אם אתה עדיין משתמש בכולם.</p>`;
+    })()}
+
     <h2 style="margin-inline-start:4px">קטגוריות</h2>
     <div class="card list">
       ${state.categories.map((c, i) => `
@@ -945,6 +1017,17 @@ function openEntrySheet(entry, presetCatId = null) {
       <strong>${entry ? 'עריכת תנועה' : 'תנועה חדשה'}</strong>
       <button data-action="save-entry" id="save-btn">שמירה</button>
     </div>
+
+    ${entry ? '' : (() => {
+      const picks = quickPicks();
+      return picks.length ? `
+        <div id="quick-section">
+          <div class="field-label">⚡ מהיר</div>
+          <div class="chips">
+            ${picks.map((q) => `<button class="chip" data-action="quick-pick" data-note="${esc(q.note)}" data-cat="${esc(q.catId)}">${esc(catById(q.catId).icon)} ${esc(q.note)}</button>`).join('')}
+          </div>
+        </div>` : '';
+    })()}
 
     ${typeAndAmountFields(sheet.income, entry?.amount)}
 
@@ -1211,6 +1294,18 @@ document.addEventListener('click', (ev) => {
 
     case 'add-entry': openEntrySheet(null); break;
     case 'add-entry-cat': openEntrySheet(null, id); break;
+    case 'quick-pick': {
+      $('#f-note').value = el.dataset.note;
+      sheet.catId = el.dataset.cat;
+      sheet.income = false;
+      document.querySelectorAll('.segmented button').forEach((b) => b.classList.toggle('on', b.dataset.income === '0'));
+      $('#cat-section').hidden = false;
+      document.querySelectorAll('.cat-choice').forEach((b) => b.classList.toggle('selected', b.dataset.id === sheet.catId));
+      document.querySelectorAll('.chip').forEach((b) => b.classList.toggle('on', b === el));
+      updateEntrySaveState();
+      $('#f-amount').focus();
+      break;
+    }
     case 'open-cat': openCategoryDetail(id); break;
     case 'cat-bar':
       sheet.sel = el.dataset.key; sheet.scroll = $('#sheet').scrollTop; renderCategoryDetail();
